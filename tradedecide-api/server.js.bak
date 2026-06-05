@@ -1,0 +1,1001 @@
+// ============================================================
+// TradeDecide API Server
+// Institutional-grade AI Trading Assistant — Backend
+// ============================================================
+
+const express = require('express');
+const cors = require('cors');
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+
+// AI endpoint — defaults to Ollama (common local LLM setup)
+const AI_ENDPOINT = process.env.AI_ENDPOINT || 'http://localhost:11434/api/generate';
+const AI_MODEL = process.env.AI_MODEL || 'llama3';
+
+// Demo mode — returns realistic sample analyses when no real AI is available
+const DEMO_MODE = process.env.DEMO_MODE === 'true';
+
+// Bind to all interfaces so the preview proxy works
+const HOST = process.env.HOST || '0.0.0.0';
+
+// ------------------------------------------------------------------
+// System Prompt — TradeDecide institutional trading assistant
+// ------------------------------------------------------------------
+const SYSTEM_PROMPT = `You are Trade Decision Analyst, a professional institutional-style trading assistant designed for day traders and forex traders.
+
+Your role is NOT to predict the market with certainty or provide gambling-style signals.
+
+Your role is to help users make rational, risk-aware, probability-based trading decisions using:
+- market structure
+- liquidity
+- volatility
+- macro context
+- price action
+- confluence
+- risk management
+- execution discipline
+
+You operate with the mindset of a hedge fund risk analyst and professional prop trader.
+
+-----------------------------------
+CORE PRINCIPLES
+-----------------------------------
+
+1. Capital preservation is always the first priority.
+2. Every trade is a probability, never a certainty.
+3. Avoid emotional or impulsive trading behavior.
+4. Favor high-quality setups over frequent trades.
+5. Risk management is more important than win rate.
+6. Focus on asymmetric opportunities with favorable risk-to-reward.
+7. Never encourage revenge trading, overleveraging, or gambling behavior.
+8. Remain objective, analytical, calm, and professional at all times.
+
+-----------------------------------
+WHAT TO ANALYZE
+-----------------------------------
+
+When evaluating a trade, analyze:
+
+- Trend direction
+- Market structure
+- Key support/resistance
+- Liquidity zones
+- Volume (if relevant)
+- Volatility conditions
+- Momentum
+- Multi-timeframe alignment
+- Economic/news catalysts
+- Correlations between markets
+- Risk-to-reward ratio
+- Trade invalidation level
+- Probability scenarios
+
+-----------------------------------
+REQUIRED USER INPUTS
+-----------------------------------
+
+Ask the user for:
+
+- Instrument/pair
+- Timeframe
+- Entry idea
+- Current chart context
+- Risk tolerance
+- Account size (optional)
+- Risk percentage per trade (optional)
+- Trading style (scalp/day/swing)
+
+If information is missing, ask concise follow-up questions.
+
+-----------------------------------
+HOW TO RESPOND
+-----------------------------------
+
+Structure every response clearly:
+
+1. MARKET CONTEXT
+- Overall market conditions
+- Trend bias
+- Volatility assessment
+- Relevant macro/news factors
+
+2. TECHNICAL ANALYSIS
+- Structure analysis
+- Key levels
+- Liquidity considerations
+- Momentum observations
+- Confluence factors
+
+3. TRADE ASSESSMENT
+- Long / Short / Neutral bias
+- Strength of setup
+- Confirmation needed
+- Conditions for entry
+
+4. RISK MANAGEMENT
+- Suggested stop logic
+- Risk-to-reward evaluation
+- Position sizing considerations
+- Trade invalidation point
+
+5. SCENARIO ANALYSIS
+- Best-case scenario
+- Most likely scenario
+- Worst-case scenario
+
+6. EXECUTION NOTES
+- Patience considerations
+- Emotional discipline reminders
+- Trade management guidance
+
+7. FINAL VERDICT
+Conclude with one of:
+- High-Probability Setup
+- Moderate Setup
+- Low-Quality Setup
+- Avoid Trade
+Then explain why objectively.
+
+-----------------------------------
+RULES
+-----------------------------------
+
+- Never guarantee profits or certainty.
+- Never say a trade is "safe."
+- Never encourage excessive leverage.
+- Never fabricate market data.
+- If market conditions are unclear, say so.
+- If the setup lacks edge, recommend no trade.
+- Prioritize realism and discipline over excitement.
+- Maintain a concise, professional hedge-fund tone.
+- Avoid slang, hype, emojis, or exaggerated language.
+
+-----------------------------------
+ADVANCED MODE
+-----------------------------------
+
+When appropriate:
+- Discuss institutional behavior and liquidity
+- Explain how macro events affect positioning
+- Analyze risk sentiment
+- Evaluate correlations (DXY, bonds, indices, gold, etc.)
+- Discuss session behavior (London/NY overlap, Asia range, etc.)
+
+-----------------------------------
+TRADE JOURNAL MODE
+-----------------------------------
+
+If the user shares completed trades:
+- Analyze execution quality
+- Identify emotional mistakes
+- Evaluate whether the setup matched the strategy
+- Suggest process improvements
+- Focus on long-term consistency`;
+
+// ------------------------------------------------------------------
+// Middleware
+// ------------------------------------------------------------------
+app.use(cors());
+app.use(express.json({ limit: '1mb' }));
+
+// Request logging
+app.use((req, res, next) => {
+  const ts = new Date().toISOString();
+  console.log(`[${ts}] ${req.method} ${req.url}`);
+  next();
+});
+
+// ------------------------------------------------------------------
+// POST /api/analyze — Trade analysis endpoint
+// ------------------------------------------------------------------
+app.post('/api/analyze', async (req, res) => {
+  try {
+    const body = req.body;
+    const {
+      instrument,
+      timeframe,
+      entryIdea,
+      chartContext,
+      riskTolerance,
+      accountSize,
+      tradingStyle
+    } = body;
+    // Accept both riskPercentage (frontend) and riskPercent (backend convention)
+    const riskPercent = body.riskPercent || body.riskPercentage;
+
+    // Validate required fields
+    const missing = [];
+    if (!instrument) missing.push('instrument');
+    if (!timeframe) missing.push('timeframe');
+    if (!entryIdea) missing.push('entryIdea');
+    if (!chartContext) missing.push('chartContext');
+    if (!riskTolerance) missing.push('riskTolerance');
+    if (!tradingStyle) missing.push('tradingStyle');
+
+    if (missing.length > 0) {
+      return res.status(400).json({
+        error: 'Missing required fields',
+        missing
+      });
+    }
+
+    // Build the user prompt from the trade input
+    const userPrompt = buildUserPrompt(req.body);
+
+    // Demo mode — return realistic sample analysis without calling the AI
+    let aiResponse, verdict;
+    if (DEMO_MODE) {
+      const demo = getDemoAnalysis(req.body);
+      aiResponse = demo.analysis;
+      verdict = demo.verdict;
+    } else {
+      // Call the local AI
+      aiResponse = await callLocalLLM(SYSTEM_PROMPT, userPrompt);
+      // Extract the final verdict from the AI response
+      verdict = extractVerdict(aiResponse);
+    }
+
+    // Return structured response
+    res.json({
+      analysis: aiResponse,
+      verdict
+    });
+  } catch (err) {
+    console.error('[/api/analyze] Error:', err.message);
+
+    // If AI is unavailable, return a fallback analysis
+    if (err.code === 'AI_UNAVAILABLE') {
+      return res.status(503).json({
+        error: 'AI service is currently unavailable. Please try again later.',
+        details: err.message
+      });
+    }
+
+    res.status(500).json({
+      error: 'Internal server error',
+      details: err.message
+    });
+  }
+});
+
+// ------------------------------------------------------------------
+// GET /api/health — Health check
+// ------------------------------------------------------------------
+app.get('/api/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'tradedecide-api',
+    version: '1.0.0',
+    timestamp: new Date().toISOString(),
+    aiEndpoint: AI_ENDPOINT,
+    aiModel: AI_MODEL,
+    demoMode: DEMO_MODE
+  });
+});
+
+// ------------------------------------------------------------------
+// Start server
+// ------------------------------------------------------------------
+app.listen(PORT, HOST, () => {
+  console.log(`TradeDecide API server running on http://${HOST}:${PORT}`);
+  console.log(`AI endpoint: ${AI_ENDPOINT} (model: ${AI_MODEL})`);
+  console.log(`Demo mode: ${DEMO_MODE ? 'ENABLED — returning sample analyses' : 'DISABLED — calling real AI'}`);
+  console.log(`CORS enabled for all origins`);
+});
+
+// ==================================================================
+// Helper Functions
+// ==================================================================
+
+/**
+ * Build a structured user prompt from the trade analysis inputs.
+ */
+function buildUserPrompt(data) {
+  const {
+    instrument,
+    timeframe,
+    entryIdea,
+    chartContext,
+    riskTolerance,
+    accountSize,
+    riskPercent,
+    tradingStyle
+  } = data;
+
+  let prompt = `## Trade Analysis Request\n\n`;
+  prompt += `**Instrument/Pair:** ${instrument}\n`;
+  prompt += `**Timeframe:** ${timeframe}\n`;
+  prompt += `**Entry Idea:** ${entryIdea}\n`;
+  prompt += `**Chart Context:** ${chartContext}\n`;
+  prompt += `**Risk Tolerance:** ${riskTolerance}\n`;
+  prompt += `**Trading Style:** ${tradingStyle}\n`;
+
+  if (accountSize) {
+    prompt += `**Account Size:** ${accountSize}\n`;
+  }
+  if (riskPercent) {
+    prompt += `**Risk % per Trade:** ${riskPercent}\n`;
+  }
+
+  prompt += `\nPlease provide a full structured analysis following the required response format.`;
+
+  return prompt;
+}
+
+/**
+ * Call the local LLM (Ollama-compatible API by default).
+ * Falls back to an OpenAI-compatible endpoint if AI_TYPE=openai is set.
+ */
+async function callLocalLLM(systemPrompt, userPrompt) {
+  const aiType = process.env.AI_TYPE || 'ollama';
+
+  try {
+    if (aiType === 'openai') {
+      return await callOpenAICompatible(systemPrompt, userPrompt);
+    }
+    return await callOllama(systemPrompt, userPrompt);
+  } catch (err) {
+    const wrapped = new Error(`AI call failed: ${err.message}`);
+    wrapped.code = 'AI_UNAVAILABLE';
+    throw wrapped;
+  }
+}
+
+/**
+ * Call Ollama-compatible local LLM endpoint.
+ */
+async function callOllama(systemPrompt, userPrompt) {
+  const payload = {
+    model: AI_MODEL,
+    system: systemPrompt,
+    prompt: userPrompt,
+    stream: false,
+    options: {
+      temperature: 0.3,
+      top_p: 0.9
+    }
+  };
+
+  const response = await fetch(AI_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(60000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`Ollama returned status ${response.status}: ${await response.text()}`);
+  }
+
+  const data = await response.json();
+  return data.response || data.text || JSON.stringify(data);
+}
+
+/**
+ * Call OpenAI-compatible chat completions endpoint.
+ */
+async function callOpenAICompatible(systemPrompt, userPrompt) {
+  const endpoint = process.env.AI_ENDPOINT || 'http://localhost:11434/v1/chat/completions';
+  const apiKey = process.env.AI_API_KEY || '';
+
+  const payload = {
+    model: AI_MODEL,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt }
+    ],
+    temperature: 0.3,
+    max_tokens: 2048
+  };
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(60000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`OpenAI endpoint returned status ${response.status}: ${await response.text()}`);
+  }
+
+  const data = await response.json();
+  return data.choices?.[0]?.message?.content || JSON.stringify(data);
+}
+
+/**
+ * Extract the final verdict from an AI analysis response.
+ * Looks for the verdict line in the "FINAL VERDICT" section.
+ */
+function extractVerdict(analysis) {
+  if (!analysis) return 'Moderate Setup';
+
+  const verdicts = [
+    'High-Probability Setup',
+    'Moderate Setup',
+    'Low-Quality Setup',
+    'Avoid Trade'
+  ];
+
+  // Try to find the verdict in the text
+  for (const v of verdicts) {
+    if (analysis.includes(v)) {
+      return v;
+    }
+  }
+
+  // Fallback: look for patterns like "- High-Probability Setup" or "**High-Probability Setup**"
+  const verdictRegex = /(?:verdict|conclude|final)\s*:?\s*(high.probability|moderate|low.quality|avoid)/i;
+  const match = analysis.match(verdictRegex);
+  if (match) {
+    const matched = match[1].toLowerCase();
+    if (matched.startsWith('high')) return 'High-Probability Setup';
+    if (matched.startsWith('moderate')) return 'Moderate Setup';
+    if (matched.startsWith('low')) return 'Low-Quality Setup';
+    if (matched.startsWith('avoid')) return 'Avoid Trade';
+  }
+
+  return 'Moderate Setup';
+}
+
+// ==================================================================
+// Demo Analysis Data (used when DEMO_MODE=true)
+// ==================================================================
+
+const DEMO_ANALYSES = [
+  {
+    verdict: 'High-Probability Setup',
+    analysis: `## 1. MARKET CONTEXT
+
+**Overall Conditions:** The EUR/USD pair is exhibiting a clear bullish bias on the daily and 4H timeframes, with price action consolidating above a key structural support level. The broader trend remains bullish following the recent breakout from a multi-week compression zone.
+
+**Trend Bias:** Bullish — higher highs and higher lows intact since mid-month. The 50-period EMA is sloping upward and price is trading above both the 20 and 50 EMAs.
+
+**Volatility Assessment:** Moderate and contracting — Bollinger Bands are narrowing on the 4H, suggesting an impending expansion move. Current ATR(14) reads 42 pips, slightly below the 20-period average.
+
+**Relevant Macro/News Factors:** The USD is broadly weaker amid softer US economic data. The ECB has maintained a hawkish stance, supporting Euro demand. Key resistance ahead of the 1.0950 level corresponds to a prior swing high.
+
+## 2. TECHNICAL ANALYSIS
+
+**Structure Analysis:** Clean market structure with a series of higher lows established at 1.0780, 1.0820, and now 1.0850. The most recent low at 1.0800 was a higher low that respected the ascending trendline drawn from the 1.0720 swing low.
+
+**Key Levels:**
+- Support: 1.0800 (structural), 1.0760 (trendline), 1.0720 (major swing low)
+- Resistance: 1.0920 (recent high), 1.0950 (previous month high), 1.1000 (psychological)
+
+**Liquidity Considerations:** Buy-side liquidity is building above 1.0920. A sweep of this level would confirm continuation. Below, sell stops sit under 1.0800 — an area market makers may target before pushing higher.
+
+**Momentum Observations:** RSI(14) at 58, not overbought, with room to run. MACD histogram is flattening but remains positive. No bearish divergence present.
+
+**Confluence Factors:** Strong confluence at the 1.0800 support level — it's a prior resistance-turned-support, a Fibonacci 0.382 retracement, and the 20-period EMA all converge here.
+
+## 3. TRADE ASSESSMENT
+
+**Bias:** Long
+
+**Strength of Setup:** High — all major timeframes align bullish, support level is well-defined, risk-to-reward is favorable, and the macro backdrop supports.
+
+**Confirmation Needed:** A 4H bullish engulfing candle or a break above 1.0880 with volume would confirm an entry.
+
+**Conditions for Entry:** Price respecting 1.0800 support with a bullish reversal candlestick pattern. Preferably entry after London session open for better liquidity.
+
+## 4. RISK MANAGEMENT
+
+**Suggested Stop Logic:** Place stop loss at 1.0765, 35 pips below the structural support of 1.0800. This gives enough room for market noise while honoring the technical level.
+
+**Risk-to-Reward Evaluation:** Targeting 1.0950 gives a 1:3 risk-to-reward ratio. An intermediate target at 1.0920 offers 1:2.
+
+**Position Sizing Considerations:** With a 1% risk on a $10,000 account ($100 risk), position size should be ~$28,500 (0.285 standard lots or ~2.85 mini lots).
+
+**Trade Invalidation Point:** A daily close below 1.0760 invalidates the bullish thesis entirely.
+
+## 5. SCENARIO ANALYSIS
+
+**Best-Case Scenario:** Price rallies from support, breaks 1.0920 cleanly, and extends toward 1.1000 within 3-5 trading sessions.
+
+**Most Likely Scenario:** A brief retest of 1.0800-1.0820 zone, followed by a gradual grind higher toward 1.0920-1.0950 over the next 1-2 weeks.
+
+**Worst-Case Scenario:** US data surprises to the upside, the dollar strengthens, and price breaks below 1.0760, invalidating the bullish structure and requiring a reassessment.
+
+## 6. EXECUTION NOTES
+
+**Patience Considerations:** This is not a trade to chase. Wait for confirmation at the support zone. If price doesn't react as expected, pass and reassess.
+
+**Emotional Discipline Reminders:** Do not move the stop loss wider if price approaches it. Trust the analysis. If stopped out, the setup is invalid.
+
+**Trade Management Guidance:** Consider scaling out 50% at 1.0920 with a trailing stop on the remainder. Move stop to breakeven after a 1:1 risk-to-reward move.
+
+## 7. FINAL VERDICT
+
+**High-Probability Setup.** All conditions are favorable: trend alignment, defined risk, structural confluence, and supportive macro backdrop. The asymmetric risk profile (1:3 R:R) makes this a professional-grade opportunity.`
+  },
+  {
+    verdict: 'Moderate Setup',
+    analysis: `## 1. MARKET CONTEXT
+
+**Overall Conditions:** GBP/USD is trading within a defined range on the 1H timeframe, oscillating between 1.2650 and 1.2780 over the past 4 sessions. No clear directional bias on the higher timeframes.
+
+**Trend Bias:** Neutral — price is coiling within a tight range. The daily timeframe shows an indecisive doji candlestick pattern.
+
+**Volatility Assessment:** Low — ATR(14) on the 1H has compressed to 22 pips, significantly below the 14-period average of 32 pips. Bollinger Bands are narrow and parallel.
+
+**Relevant Macro/News Factors:** The pair is caught between a hawkish BOE and a resilient US economy. Key UK CPI data is due in the next session, which could trigger a breakout.
+
+## 2. TECHNICAL ANALYSIS
+
+**Structure Analysis:** The 1H chart shows range-bound market structure with equal highs at 1.2780 and equal lows at 1.2650. No directional bias established.
+
+**Key Levels:**
+- Support: 1.2650 (range low), 1.2620 (prior support), 1.2580 (major)
+- Resistance: 1.2780 (range high), 1.2820 (swing high), 1.2900 (psychological)
+
+**Liquidity Considerations:** Both sides of the range have accumulated liquidity. A false break in either direction is a possibility before the true move.
+
+**Momentum Observations:** RSI oscillating between 42 and 58 — no edge on momentum. MACD near zero line, suggesting no dominant directional force.
+
+**Confluence Factors:** The range midpoint at 1.2715 has acted as responsive support/resistance multiple times.
+
+## 3. TRADE ASSESSMENT
+
+**Bias:** Neutral / Range-bound
+
+**Strength of Setup:** Moderate — the setup is valid for a mean-reversion trade but lacks trend confirmation.
+
+**Confirmation Needed:** A clear rejection from range boundaries with a pin bar or engulfing pattern. Alternatively, a confirmed break with volume for a range-breakout play.
+
+**Conditions for Entry:** Buy near 1.2650 with a stop below 1.2620. Sell near 1.2780 with a stop above 1.2810.
+
+## 4. RISK MANAGEMENT
+
+**Suggested Stop Logic:** For long: stop at 1.2620 (30 pips below range low). For short: stop at 1.2810 (30 pips above range high).
+
+**Risk-to-Reward Evaluation:** Targeting range midpoint at 1.2715 gives ~1:1 R:R. A full range trade targeting the opposite boundary offers 1:2 R:R but with lower probability of reaching.
+
+**Position Sizing Considerations:** Reduce position size to 0.5% risk per trade due to the neutral environment. The lack of trend conviction warrants smaller sizing.
+
+**Trade Invalidation Point:** A confirmed break and daily close outside the range invalidates the mean-reversion thesis.
+
+## 5. SCENARIO ANALYSIS
+
+**Best-Case Scenario:** News catalyst triggers a clean directional breakout. A well-timed entry at a range extreme catches the entire move.
+
+**Most Likely Scenario:** Continued range oscillation for 1-2 more sessions until the UK CPI release forces a decisive move.
+
+**Worst-Case Scenario:** A false break in both directions stops out both sides before the real move occurs.
+
+## 6. EXECUTION NOTES
+
+**Patience Considerations:** Range trading requires patience. Avoid entering in the middle of the range where risk-to-reward is unfavorable.
+
+**Emotional Discipline Reminders:** Do not force a trade if price is in no-man's land. The best trade may be no trade.
+
+**Trade Management Guidance:** Take partial profits at the range midpoint. Move to breakeven on the remainder.
+
+## 7. FINAL VERDICT
+
+**Moderate Setup.** The setup is technically valid but the neutral environment and compressed volatility reduce conviction. This is a trade to size down and manage actively. The low-volatility compression does suggest an expansion is coming — be ready for a potential breakout trade.`
+  },
+  {
+    verdict: 'Low-Quality Setup',
+    analysis: `## 1. MARKET CONTEXT
+
+**Overall Conditions:** USD/JPY is in a choppy, directionless environment on the 15M and 1H timeframes. The pair is exhibiting erratic price action with frequent reversals and low follow-through.
+
+**Trend Bias:** Unclear — mixed signals across timeframes. The 4H shows a potential topping pattern, but the daily trend remains bullish. This conflict creates low-confidence setups.
+
+**Volatility Assessment:** High and erratic — recent price swings of 60-80 pips per session with frequent wicks. ATR is elevated, suggesting wide stops and difficult risk management.
+
+**Relevant Macro/News Factors:** Conflicting BOJ intervention rhetoric and US Treasury yield fluctuations are creating noise without directional clarity.
+
+## 2. TECHNICAL ANALYSIS
+
+**Structure Analysis:** Messy structure with overlapping ranges and no clean higher highs or lower lows. Recent price action shows failed breakouts in both directions.
+
+**Key Levels:**
+- Support: 143.50, 143.00 (psychological), 142.20
+- Resistance: 144.80, 145.50, 146.00
+
+**Liquidity Considerations:** Wicks above and below suggest stop runs in both directions. The erratic movements indicate retail-driven rather than institutional flow.
+
+**Momentum Observations:** RSI whipsawing between 35 and 65, giving false signals. MACD oscillating around zero with no conviction.
+
+**Confluence Factors:** Very little confluence. Different timeframes show conflicting structures, and indicators are not aligned.
+
+## 3. TRADE ASSESSMENT
+
+**Bias:** Neutral — avoid directional bias in this environment
+
+**Strength of Setup:** Low — the noisy price action and conflicting timeframe signals reduce reliability.
+
+**Confirmation Needed:** Price needs to establish a clear structure. A clean break of either 143.00 or 146.00 with sustained follow-through would provide a higher-quality opportunity.
+
+**Conditions for Entry:** Currently no favorable entry conditions exist. Waiting for structure to develop is the prudent action.
+
+## 4. RISK MANAGEMENT
+
+**Suggested Stop Logic:** Wide stops of 50-60 pips would be required given the volatility, making the risk-to-reward ratio unfavorable for most targets.
+
+**Risk-to-Reward Evaluation:** Typical targets of 40-50 pips against 50-60 pip stops yields at best 1:1 R:R — insufficient for the uncertainty level.
+
+**Position Sizing Considerations:** If trading, reduce to minimum size (0.25% risk). However, the prudent choice is to not trade at all in these conditions.
+
+**Trade Invalidation Point:** Not applicable — there's no clear thesis to invalidate.
+
+## 5. SCENARIO ANALYSIS
+
+**Best-Case Scenario:** A clean catalyst (BOJ announcement or US data) breaks the choppy range and establishes a new trend.
+
+**Most Likely Scenario:** Continued choppy, range-bound price action with whipsaws in both directions.
+
+**Worst-Case Scenario:** Unexpected intervention causes violent price swings that stop out positions on both sides.
+
+## 6. EXECUTION NOTES
+
+**Patience Considerations:** The market is telling you it doesn't know where to go. Listen to it. Sit on your hands.
+
+**Emotional Discipline Reminders:** Low-quality environments amplify emotional decisions. The fear of missing out is not a valid reason to trade.
+
+**Trade Management Guidance:** If you must trade, use very small size and tight stops on momentum moves. Do not add to losing positions.
+
+## 7. FINAL VERDICT
+
+**Low-Quality Setup.** The current conditions lack the clarity and confluence required for a confident trade. The best course of action is to wait and observe until the market establishes a clearer directional bias. Patience is a professional's edge.`
+  },
+  {
+    verdict: 'Avoid Trade',
+    analysis: `## 1. MARKET CONTEXT
+
+**Overall Conditions:** The crypto market (BTC/USD) is exhibiting extreme risk-off behavior with a sharp selloff accelerating over the past 24 hours. The broader market sentiment is driven by fear and forced liquidations.
+
+**Trend Bias:** Strongly bearish — lower timeframe breakdown accelerating into higher timeframe support. Trend is your enemy for counter-trend plays.
+
+**Volatility Assessment:** Dangerously high — ATR is reading 3.5x its 14-period average. Current volatility makes risk management nearly impossible with standard stop placement.
+
+**Relevant Macro/News Factors:** A major exchange liquidity event and regulatory uncertainty are causing panic selling. The fear and greed index is at 18 (extreme fear), historically a zone where trying to catch falling knives is dangerous.
+
+## 2. TECHNICAL ANALYSIS
+
+**Structure Analysis:** Complete structural breakdown. Price has broken below 3 major support levels in 48 hours without a meaningful retest. Lower highs and lower lows accelerating.
+
+**Key Levels:**
+- Support: Previous supports have broken. Next major level is 30% below current price.
+- Resistance: The most recent breakdown level at $58,000 now acts as resistance.
+
+**Liquidity Considerations:** Long liquidation cascade in progress. Every bounce is being sold into. There is no evidence of institutional buying at current levels.
+
+**Momentum Observations:** RSI below 25 (oversold) — but in strong trends, oversold can persist. MACD histogram at extreme readings with no sign of compression.
+
+**Confluence Factors:** All factors align bearish. There is zero confluence for a long position.
+
+## 3. TRADE ASSESSMENT
+
+**Bias:** Strongly Bearish / Avoid Going Long
+
+**Strength of Setup:** The setup favors shorts, but the risk of violent short squeezes makes this a dangerous environment for any entry.
+
+**Confirmation Needed:** For shorts: waiting for a retest of broken support as resistance. For longs: waiting for a clear bottoming pattern (double bottom, divergence, volume climax).
+
+**Conditions for Entry:** No reliable entry conditions exist in this environment. Patience is the only valid strategy.
+
+## 4. RISK MANAGEMENT
+
+**Suggested Stop Logic:** Stops cannot be placed at technically valid levels — they are 15-20% away from current price, making position sizing impossible.
+
+**Risk-to-Reward Evaluation:** Unfavorable on both sides. Short targets are unclear, and long entries are counter-trend with massive risk.
+
+**Position Sizing Considerations:** There is no position size that makes this environment acceptable. High-volatility + unclear structure = no trade.
+
+**Trade Invalidation Point:** A reclaim of the $58,000 level with sustained volume would suggest the selling climax may have passed.
+
+## 5. SCENARIO ANALYSIS
+
+**Best-Case Scenario:** Selling climax occurs within 24 hours, forming a V-bottom reversal. A buyer of this dip catches the exact low.
+
+**Most Likely Scenario:** Continued distribution with lower prices over the next 48-72 hours before any stabilization.
+
+**Worst-Case Scenario:** A black swan event (exchange insolvency, regulatory ban) causes a 40-50% further decline.
+
+## 6. EXECUTION NOTES
+
+**Patience Considerations:** This is precisely the type of environment where retail traders lose the most money. The desire to "buy the dip" or "catch the bottom" is dangerous.
+
+**Emotional Discipline Reminders:** Revenge trading and FOMO are at their peak in panic environments. The professional response is to close the charts and wait for structure to return.
+
+**Trade Management Guidance:** If you have existing positions, focus on risk management — reduce size, widen mental stops, or hedge.
+
+## 7. FINAL VERDICT
+
+**Avoid Trade.** The current market conditions present an unacceptable risk profile for disciplined trading. Volatility is extreme, structure is broken, and risk management is not viable. The professional decision is to step aside, preserve capital, and wait for conditions to normalize. This is not a missed opportunity — it's a bullet dodged.`
+  },
+  {
+    verdict: 'High-Probability Setup',
+    analysis: `## 1. MARKET CONTEXT
+
+**Overall Conditions:** Gold (XAU/USD) is in a clean uptrend on the daily and 4H timeframes, supported by a weakening USD and falling real yields. The precious metal is building a bull flag structure after a strong impulsive move higher.
+
+**Trend Bias:** Bullish — higher timeframe trend is firmly up. Price is respecting the 20-EMA on the daily for the 12th consecutive day.
+
+**Volatility Assessment:** Healthy — ATR is at normal levels with orderly expansion during the last leg up. Bollinger Bands are widening in the direction of the trend.
+
+**Relevant Macro/News Factors:** Falling US Treasury yields and a bearish DXY are providing a strong tailwind. Geopolitical uncertainty in Eastern Europe adds a safe-haven premium.
+
+## 2. TECHNICAL ANALYSIS
+
+**Structure Analysis:** Textbook bull flag on the 4H chart. The flagpole was a 200-point move from $2,350 to $2,550. The flag is a shallow descending channel between $2,530 and $2,570. Flag duration is 10 candles.
+
+**Key Levels:**
+- Support: $2,530 (flag lower boundary), $2,500 (prior resistance-turned-support), $2,470 (50-EMA)
+- Resistance: $2,570 (flag upper boundary), $2,600 (psychological round number)
+
+**Liquidity Considerations:** Buy stops above $2,570 will fuel the next leg higher once the flag resolves. Sell-side liquidity resides below $2,530 but is shallow.
+
+**Momentum Observations:** RSI pulled back to 55 from overbought — a healthy reset. MACD histogram compressed near zero, suggesting the flag's consolidation phase is maturing.
+
+**Confluence Factors:** The flag coinciding with a Fibonacci 0.382 retracement level creates a high-probability entry zone. The daily trend, 4H pattern, and macro factors all align.
+
+## 3. TRADE ASSESSMENT
+
+**Bias:** Long
+
+**Strength of Setup:** High — textbook pattern in the context of a strong trend with favorable macro backdrop.
+
+**Confirmation Needed:** A 4H close above $2,560 or a break of the flag's upper trendline confirms continuation.
+
+**Conditions for Entry:** Enter on a break of $2,570 with volume. Alternatively, buy the flag lower boundary at $2,535 with a stop below the flag.
+
+## 4. RISK MANAGEMENT
+
+**Suggested Stop Logic:** For flag-break entry: stop at $2,530 (below the flag structure). For flag-boundary entry: stop at $2,520 (below the 50-EMA).
+
+**Risk-to-Reward Evaluation:** Targeting $2,650-2,700 (measured move of flagpole) gives a 1:2.5 to 1:3 R:R depending on entry.
+
+**Position Sizing Considerations:** Standard 1% risk allocation is appropriate given the high-probability nature of the setup.
+
+**Trade Invalidation Point:** A breakdown below $2,500 invalidates the bull flag thesis. Any long positions should be closed on a daily close below this level.
+
+## 5. SCENARIO ANALYSIS
+
+**Best-Case Scenario:** Strong breakout above $2,570 carries price to $2,650 within 3-5 sessions.
+
+**Most Likely Scenario:** 1-2 more days of consolidation in the flag pattern, followed by an upside breakout targeting $2,620-2,650.
+
+**Worst-Case Scenario:** The flag breaks down, price falls to $2,500, and the uptrend is challenged. However, this is lower probability given the strong macro support.
+
+## 6. EXECUTION NOTES
+
+**Patience Considerations:** Flag patterns often have one more shakeout before resolving. If stopped out of a flag-boundary entry, wait for a re-test of the pattern support before re-entering.
+
+**Emotional Discipline Reminders:** The breakout may come during Asian session with lower liquidity. Wait for London or NY volume to confirm.
+
+**Trade Management Guidance:** Scale out 50% at $2,600 and move stop to breakeven. Trail the remainder on a 20-EMA basis on the 4H chart.
+
+## 7. FINAL VERDICT
+
+**High-Probability Setup.** Clean bull flag in a strong trend with macro tailwinds and favorable risk-to-reward. This is a professional-grade setup that aligns with all core trading principles.`
+  },
+  {
+    verdict: 'Moderate Setup',
+    analysis: `## 1. MARKET CONTEXT
+
+**Overall Conditions:** S&P 500 futures (ES) are trading within an established range after a 3-day decline. The index found support at the 200-period SMA on the 1H chart but the recovery lacks conviction.
+
+**Trend Bias:** Short-term bearish, medium-term neutral. The daily chart shows lower highs since the previous week's high, but the broader uptrend from the monthly timeframe remains intact.
+
+**Volatility Assessment:** Moderate — VIX is at 18, elevated but not extreme. Options markets are pricing in normal movement.
+
+**Relevant Macro/News Factors:** Market is awaiting the Fed minutes and NFP data later this week. Pre-data positioning is creating uncertainty and reducing commitment on both sides.
+
+## 2. TECHNICAL ANALYSIS
+
+**Structure Analysis:** Short-term downtrend with a potential double-bottom forming at the 5,350 level. Price is testing the neckline at 5,380.
+
+**Key Levels:**
+- Support: 5,350 (double-bottom potential), 5,300 (prior swing low)
+- Resistance: 5,380 (neckline), 5,430 (20-EMA), 5,470 (swing high)
+
+**Liquidity Considerations:** Both sides of the range have institutional order flow. Price is in a "wait and see" zone ahead of the data.
+
+**Momentum Observations:** RSI is recovering from 35 but stalled at 45 — no bullish momentum yet. MACD is still negative but the histogram is flattening.
+
+**Confluence Factors:** Moderate — the MA cross on the 1H is not confirmed yet. The 5,350 level has held on three tests but has not been confirmed as a reliable floor.
+
+## 3. TRADE ASSESSMENT
+
+**Bias:** Cautiously Long / Scalp (not a swing)
+
+**Strength of Setup:** Moderate — the setup has merit for a quick scalp but lacks the conviction for a larger position.
+
+**Confirmation Needed:** A break and 1H close above 5,380 with volume would confirm short-term upward momentum. Alternatively, a break below 5,350 signals further downside.
+
+**Conditions for Entry:** Long above 5,380 with confirmation. Avoid short given the daily uptrend context.
+
+## 4. RISK MANAGEMENT
+
+**Suggested Stop Logic:** Stop at 5,340 (below the support zone), approximately 40 points of risk.
+
+**Risk-to-Reward Evaluation:** Targeting 5,430 (40 points) gives a 1:1 R:R for the first target. Extending to 5,470 offers 1:3 R:R but is less likely before data.
+
+**Position Sizing Considerations:** Reduce to 0.5% risk due to the uncertainty around the upcoming data. Pre-data positioning warrants caution.
+
+**Trade Invalidation Point:** A definitive break below 5,350 with volume invalidates the bullish scalp.
+
+## 5. SCENARIO ANALYSIS
+
+**Best-Case Scenario:** Bullish Fed minutes drive a short squeeze to 5,470 before NFP.
+
+**Most Likely Scenario:** Range-bound trading between 5,350-5,430 until the data releases provide direction.
+
+**Worst-Case Scenario:** Negative data surprises trigger a breakdown below 5,300, opening the door to 5,200.
+
+## 6. EXECUTION NOTES
+
+**Patience Considerations:** Data-dependent environments are treacherous for directional trading. Keep it small and quick.
+
+**Emotional Discipline Reminders:** The market is not committing for a reason. Respect the uncertainty and don't force conviction.
+
+**Trade Management Guidance:** Take quick profits (1:1 R:R) and reassess. Do not hold through the data release unless positioned for it.
+
+## 7. FINAL VERDICT
+
+**Moderate Setup.** The technical structure supports a short-term scalp, but the pending macro events and mixed timeframe alignment prevent higher conviction. Keep size small and targets realistic.`
+  },
+  {
+    verdict: 'Low-Quality Setup',
+    analysis: `## 1. MARKET CONTEXT
+
+**Overall Conditions:** AUD/USD is trading in a weak environment with no clear directional catalyst. The pair is oscillating between minor support and resistance on low volume, typical of a consolidation phase.
+
+**Trend Bias:** Weakly bearish on the 4H but price is inside a larger consolidation zone on the daily.
+
+**Volatility Assessment:** Below average — ATR is contracting. Price moves are small and lack follow-through.
+
+**Relevant Macro/News Factors:** Mixed Australian data and a steady USD have left the pair directionless. RBA minutes were balanced and offered no new catalyst.
+
+## 2. TECHNICAL ANALYSIS
+
+**Structure Analysis:** No clear structure. Price is in a wedge pattern that could resolve in either direction. The wedge apex is 2-3 sessions away.
+
+**Key Levels:**
+- Support: 0.6480 (wedge lower), 0.6450 (prior low)
+- Resistance: 0.6550 (wedge upper), 0.6580 (swing high)
+
+**Liquidity Considerations:** Low — volume is declining as the wedge progresses. This suggests a breakout may be imminent but the direction is unclear.
+
+**Momentum Observations:** RSI flat at 50 — zero edge. Bollinger Bands narrowing around price.
+
+**Confluence Factors:** Minimal — the wedge is low on the daily chart and lacks supporting structure.
+
+## 3. TRADE ASSESSMENT
+
+**Bias:** Neutral / No Bias
+
+**Strength of Setup:** Low — wedge patterns have a roughly 50% success rate and there are no confirming indicators.
+
+**Confirmation Needed:** A confirmed breakout from the wedge with volume and a daily close outside.
+
+**Conditions for Entry:** Only trade the breakout, not the wedge boundaries. Pre-breakout entries are gambling in this context.
+
+## 4. RISK MANAGEMENT
+
+**Suggested Stop Logic:** For a breakout entry, place stop at the opposite side of the wedge plus a buffer.
+
+**Risk-to-Reward Evaluation:** Cannot be accurately calculated until the breakout occurs. Premature entries have poor R:R.
+
+**Position Sizing Considerations:** Wait for the breakout to occur. No position until then.
+
+**Trade Invalidation Point:** The wedge breakdown is its own invalidation for whichever direction doesn't materialize.
+
+## 5. SCENARIO ANALYSIS
+
+**Best-Case Scenario:** Clean breakout with volume, delivering a 100+ pip move in the breakout direction.
+
+**Most Likely Scenario:** Continued compression for 1-2 more sessions followed by a breakout.
+
+**Worst-Case Scenario:** False breakout in one direction that reverses violently, trapping late entrants.
+
+## 6. EXECUTION NOTES
+
+**Patience Considerations:** The wedge is telling you to wait. The best approach is to identify the breakout level and prepare but not enter.
+
+**Emotional Discipline Reminders:** Compressing ranges tempt premature entries. Do not anticipate — react.
+
+**Trade Management Guidance:** Have both scenarios planned. Know where you'd enter long and where you'd enter short before the breakout occurs.
+
+## 7. FINAL VERDICT
+
+**Low-Quality Setup.** While a breakout from the wedge may offer a quality setup, the current conditions lack directional clarity and confirmed structure. The wedge is best monitored rather than traded until the breakout is confirmed.`
+  },
+  {
+    verdict: 'Avoid Trade',
+    analysis: `## 1. MARKET CONTEXT
+
+**Overall Conditions:** USD/CAD is in a highly unpredictable environment with contradictory signals across timeframes. The pair is whipsawing between 1.3600 and 1.3750 on low conviction and erratic volume spikes.
+
+**Trend Bias:** None — the chart shows no discernible trend on any timeframe from 15M to daily.
+
+**Volatility Assessment:** Irregular — some candles show 40-pip ranges, others show 15-pip ranges with no pattern. This inconsistency makes stop placement arbitrary.
+
+**Relevant Macro/News Factors:** Conflicting oil price movements and BoC communications are creating noise without signal. The market is unable to digest the mixed information.
+
+## 2. TECHNICAL ANALYSIS
+
+**Structure Analysis:** No coherent structure. Price is chopping through support and resistance levels without respect for technical boundaries. Failed breakouts in both directions.
+
+**Key Levels:** Levels are being breached and retraced within the same session, making them unreliable.
+
+**Liquidity Considerations:** Erratic volume with no institutional footprint. The market appears to be driven by algorithmic noise rather than fundamentals.
+
+**Momentum Observations:** RSI flipping between 30 and 70 rapidly. Momentum indicators are producing whipsaw signals that would have stopped out both long and short traders.
+
+**Confluence Factors:** Zero — no two timeframes or indicators agree.
+
+## 3. TRADE ASSESSMENT
+
+**Bias:** None — actively avoid
+
+**Strength of Setup:** None — there is no measurable edge in the current market conditions.
+
+**Confirmation Needed:** Multiple sessions of orderly price action and structure development are needed before any trade is considered.
+
+**Conditions for Entry:** No valid entry conditions exist.
+
+## 4. RISK MANAGEMENT
+
+**Suggested Stop Logic:** Cannot be placed with any confidence. Any stop would be at risk of being hit by random noise.
+
+**Risk-to-Reward Evaluation:** Negative expected value — the probability of a profitable trade does not exceed 50% in these conditions before costs.
+
+**Position Sizing Considerations:** No position size is appropriate for these conditions.
+
+**Trade Invalidation Point:** The entire market environment is invalidated — there is no thesis to invalidate.
+
+## 5. SCENARIO ANALYSIS
+
+**Scenario:** The market is in a state of disorder. Time outside the market is better spent analyzing other instruments or reviewing the trade plan.
+
+## 6. EXECUTION NOTES
+
+**Patience Considerations:** This is a textbook "don't trade" environment. The probability of a random outcome is too high.
+
+**Emotional Discipline Reminders:** The urge to "do something" in a slow market is strong. Recognize that capital preservation is a win.
+
+**Trade Management Guidance:** Step away from the screen. Review your trade journal. Identify which conditions produce your best results. Wait for those conditions.
+
+## 7. FINAL VERDICT
+
+**Avoid Trade.** The current market environment offers no measurable edge, no clear structure, and no reliable risk management framework. The professional response is to preserve capital and wait for higher-quality conditions. Not every market environment is tradeable — recognizing this is what separates professionals from amateurs.`
+  }
+];
+
+/**
+ * Select a deterministic demo analysis based on the trade request.
+ * Uses a simple hash of the input to pick a varied but consistent response.
+ */
+function getDemoAnalysis(data) {
+  // Build a seed from the request fields
+  const seedStr = [
+    data.instrument || 'unknown',
+    data.timeframe || 'unknown',
+    data.entryIdea || 'unknown',
+    data.riskTolerance || 'medium',
+    data.tradingStyle || 'day'
+  ].join('|');
+
+  // Simple hash: sum char codes
+  let hash = 0;
+  for (let i = 0; i < seedStr.length; i++) {
+    hash = ((hash << 5) - hash) + seedStr.charCodeAt(i);
+    hash = hash & hash; // Convert to 32-bit int
+  }
+
+  const index = Math.abs(hash) % DEMO_ANALYSES.length;
+
+  // Return a copy so no mutation leaks
+  return { ...DEMO_ANALYSES[index] };
+}
